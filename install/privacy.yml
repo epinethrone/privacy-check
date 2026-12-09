@@ -1,0 +1,76 @@
+name: privacy
+
+# The shared privacy gate. Other repositories call this workflow; it also runs on this
+# repository itself. The check scans every tracked file, every commit in a pull request,
+# commit messages and author emails, and reads text inside images (embedded text + OCR).
+# A hit — or an image it cannot scan — fails the job.
+
+on:
+  workflow_call:
+    inputs:
+      require-denylist:
+        description: "Fail if the PRIVACY_DENYLIST secret is not set in the calling repository"
+        type: boolean
+        required: false
+        default: true
+    secrets:
+      PRIVACY_DENYLIST:
+        required: false
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0                     # the whole history, so every commit in a pull request is checked
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check out the shared privacy gate
+        if: github.repository != 'epinethrone/privacy-check'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          repository: epinethrone/privacy-check
+          path: .privacy-gate
+      - name: Locate the gate script
+        run: |
+          if [ "$GITHUB_REPOSITORY" = "epinethrone/privacy-check" ]; then
+            echo "GATE_SCRIPT=dev/privacy_check.py" >> "$GITHUB_ENV"
+          else
+            echo "GATE_SCRIPT=.privacy-gate/dev/privacy_check.py" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install OCR, so images are scanned rather than skipped
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq tesseract-ocr fonts-dejavu-core
+          pip install pillow
+      - name: The denylist secret must be set
+        if: inputs.require-denylist != false
+        env:
+          PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
+        run: |
+          if [ -z "$PRIVACY_DENYLIST" ]; then
+            echo "::error::The PRIVACY_DENYLIST secret is not set in this repository, so the gate cannot check for personal data. Add it under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+      - name: Gate self-test (fake canary only, no real data)
+        run: python "$GATE_SCRIPT" --self-test
+      - name: No private addresses, home paths, secrets or personal data
+        env:
+          # The real names and addresses the gate looks for. A secret, never a file in any repo:
+          # publishing the list would publish the data.
+          PRIVACY_DENYLIST: ${{ secrets.PRIVACY_DENYLIST }}
+          PRIVACY_OCR_REQUIRED: "1"   # an image this job cannot OCR fails the check, never a silent skip
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            python "$GATE_SCRIPT" "origin/$GITHUB_BASE_REF"
+          else
+            python "$GATE_SCRIPT"
+          fi
